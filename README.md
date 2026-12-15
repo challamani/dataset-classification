@@ -1,6 +1,67 @@
 # Dataset Classification
 The `dataset-classification` service generates a Dynamic dataset classification tree based on the dataset metadata.
 
+## Running and scaling
+
+Build and run with Java 21 and Maven:
+
+```sh
+mvn test
+mvn spring-boot:run
+```
+
+Records are appended to immutable JSONL chunks under `dataset.storage-dir` (default
+`./data`). Configure this directory on a persistent volume with sufficient disk space;
+it must support atomic file moves. Uploads are published only after the whole request
+succeeds. A classification reads a snapshot of the published chunks, so concurrent
+uploads are visible on the next request. Dataset names may contain only ASCII letters,
+digits, `_` and `-`. The JSON array endpoint streams records instead of buffering the
+entire request. Single-record and array uploads append to existing data.
+
+The classifier reads one record at a time and builds a case-insensitive grouping tree
+in one pass. Heap usage depends on the number of distinct groups and the size of the
+response, not just the input size; a high-cardinality tree can still be large. There is
+no fixed heap guarantee for arbitrary workbooks or group cardinality. Use disk quotas,
+request limits, and access controls appropriate for the deployment. The service does
+not currently provide dataset deletion, distributed processing, or downloadable
+per-group CSV files; `fileName` is a suggested name only.
+Ordered maps provide exact group lookup without retaining records or building per-record
+bitmaps. Bloom filters would not replace exact matching, and Spark or Flink would add
+deployment and data-transfer overhead for this single-node workload.
+
+As a reproducible reference, a locally generated workbook containing 500,000 rows,
+100 departments and 10 correlated skill values (100 leaf groups, 9.1 MiB compressed;
+inline strings) uploaded in
+1.98 seconds and classified in 0.60 seconds with Java 21 and `-Xmx128m`. This is not a
+general throughput or memory guarantee; hardware, string cardinality, workbook layout,
+disk speed, and tree size all matter.
+
+### Upload an Excel workbook
+
+```sh
+curl -F file=@employees.xlsx http://localhost:8080/api/dataset/employee/xlsx
+```
+
+The first worksheet's first row supplies unique, nonempty column names matching the
+metadata. Subsequent nonempty rows are appended as flat records. The importer streams
+XLSX XML and keeps the shared-string index on temporary disk instead of heap; it uses
+disk space for the uploaded workbook, shared strings, and the staged dataset. Only
+`.xlsx` files are supported, not `.xls`, encrypted files, or external worksheets.
+Cells are imported as text using their stored values, not Excel's display formatting:
+enter identifiers with leading zeroes as text; dates formatted as numeric Excel serials
+remain serial numbers. Formula cells require a cached value saved by Excel; formulas
+are not evaluated. Error cells, duplicate or blank headers, and malformed workbooks
+fail the upload. The default multipart upload limit is 1 GB and can be changed with
+Spring's `spring.servlet.multipart.max-file-size` and `max-request-size` properties.
+Individual XML entries are limited to 2 GiB and cell text to 1,000,000 characters.
+
+Classification decisions are evaluated in metadata order, with the first matching
+decision used at each level. The configured order price ranges intentionally leave
+gaps (including 10000); unmatched records are counted at their matched ancestors and
+reported in the server log. Missing or non-scalar classification attributes fail the
+request. Node names encode `%` as `%25`, `.` as `%2E`, and an empty segment as `%00`
+to keep paths unambiguous; labels retain the original value.
+
 ## Table of Contents
 
 - [About Dataset Metadata](#dataset-metadata)
@@ -84,7 +145,7 @@ Note:
 ### Usage
 
 #### Dataset/Entity
-Since the project exclusively supports the classification of `flat datasets`, that means no complex attribute structures, so there's no need to uphold `Java POJOs` or `domain models` for deserializing dataset records. Instead, the `Gson's JsonObject` serves as the intermediary for storing and retrieving these records efficiently.
+The project classifies flat dataset attributes. Records are stored on disk and parsed one at a time during classification.
 
 An example rest-api call to store dataset records for `employee dataset classification`
 ```curl

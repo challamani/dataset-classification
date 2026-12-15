@@ -1,152 +1,161 @@
 package com.practice.dataclassification.multigroup.service;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.practice.dataclassification.multigroup.builder.Node;
-import com.practice.dataclassification.multigroup.builder.ClassificationTreeStructure;
-import com.practice.dataclassification.multigroup.builder.Condition;
-import com.practice.dataclassification.multigroup.model.ClassificationTreeNode;
 import com.practice.dataclassification.multigroup.meta.ClassificationNode;
 import com.practice.dataclassification.multigroup.meta.ClassificationOption;
 import com.practice.dataclassification.multigroup.meta.DatasetClassificationMeta;
+import com.practice.dataclassification.multigroup.meta.Decision;
+import com.practice.dataclassification.multigroup.meta.NodeLevel;
+import com.practice.dataclassification.multigroup.model.ClassificationTreeNode;
 import com.practice.dataclassification.multigroup.model.ClassificationTreeRequest;
 import com.practice.dataclassification.multigroup.model.FlatNode;
 import com.practice.dataclassification.multigroup.repository.CommonDatasetRepository;
-import com.practice.dataclassification.multigroup.util.CommonUtil;
-import com.practice.dataclassification.multigroup.util.DataSetUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-import org.springframework.util.CollectionUtils;
 
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-
+import java.util.TreeMap;
 
 @Service
 @Slf4j
 @RequiredArgsConstructor
 public class ClassificationTreeService {
+    private final DatasetClassificationMetaReader metadataReader;
+    private final CommonDatasetRepository repository;
 
-    private final ClassificationTreeNodeService classificationTreeNodeService;
-    private final DatasetClassificationMetaReader datasetClassificationMetaReader;
-    private final CommonDatasetRepository commonDatasetRepository;
-    private ClassificationTreeStructure classificationTreeStructure;
-
-    private Map<String, List<JsonObject>> createClassificationTreeNodes(ClassificationTreeRequest request) {
-
-        List<JsonObject> dataset = commonDatasetRepository.getDatasetByName(request.datasetName());
-        Map<String, ClassificationNode> stringClassificationNodeMap = classificationTreeNodeService.createClassificationTreeNodes(dataset,
-                request.classificationOption(), request.datasetName());
-
-        try {
-            log.info("Classification tree nodes {}", new ObjectMapper().writeValueAsString(stringClassificationNodeMap));
-        } catch (JsonProcessingException e) {
-            throw new RuntimeException(e);
+    public ClassificationTreeNode getClassificationTree(ClassificationTreeRequest request) {
+        DatasetClassificationMeta metadata = metadataReader.getDatasetClassificationMetadata(request.datasetName());
+        if (metadata == null) {
+            throw new IllegalArgumentException("Unknown dataset: " + request.datasetName());
+        }
+        ClassificationOption option = metadata.classificationOptions().stream()
+                .filter(item -> item.name().equalsIgnoreCase(request.classificationOption()))
+                .findFirst().orElseThrow(() -> new IllegalArgumentException("Unknown classification option: " + request.classificationOption()));
+        List<ClassificationNode> levels = option.nodeLevels().stream()
+                .sorted(Comparator.comparingInt(NodeLevel::executionId))
+                .map(level -> metadata.classificationNodes().stream()
+                        .filter(node -> node.getName().equalsIgnoreCase(level.name()))
+                        .findFirst().orElseThrow(() -> new IllegalArgumentException("Unknown classification attribute: " + level.name())))
+                .toList();
+        if (levels.isEmpty()) {
+            throw new IllegalArgumentException("Classification option has no levels");
         }
 
-        classificationTreeStructure = new ClassificationTreeStructure.ClassificationTreeBuilder()
-                .setLevel(3)
-                .setNodes(stringClassificationNodeMap)
-                .build();
-
-        DatasetClassificationMeta metadata = datasetClassificationMetaReader.getDatasetClassificationMetadata(request.datasetName());
-        ClassificationOption classificationOption = metadata.classificationOptions().stream()
-                .filter(option1 -> option1.name().equalsIgnoreCase(request.classificationOption()))
-                .findFirst().orElse(null);
-
-        Map<String, List<JsonObject>> dataNodeDataSet = new HashMap<>();
-        dataset.forEach(record -> {
-            String evaluationString = DataSetUtil.getEvalString(record, classificationOption.nodeLevels());
-            String[] values = evaluationString.split("\\|");
-            updateTreeWithInstanceValue(record, values, classificationTreeStructure, dataNodeDataSet);
-        });
-        return dataNodeDataSet;
-    }
-
-    private void updateTreeWithInstanceValue(JsonObject record, String[] values,
-                                             ClassificationTreeStructure classificationTreeStructure,
-                                             Map<String, List<JsonObject>> dataNodeDataSet) {
-        int index = 0;
-        Node<JsonObject> rootNode = classificationTreeStructure.getRoot();
-        Integer instanceCount = rootNode.getInstanceCount() == null ? 0 : rootNode.getInstanceCount() + 1;
-        rootNode.setInstanceCount(instanceCount);
-        rootNode.getPredicateNode().forEach((k, v) -> {
-            String value = values[index];
-
-            if (v.getPredicate().test(value)) {
-                Node<JsonObject> targetNode = classificationTreeStructure.getRoot().getReferenceNode().get(k);
-                updateLinkedTargetNodes(record, values, index + 1, targetNode, dataNodeDataSet);
+        Group root = new Group("ROOT", "ROOT", null, null);
+        long[] unmatched = {0};
+        repository.forEach(request.datasetName(), record -> {
+            Group current = root;
+            for (ClassificationNode level : levels) {
+                String value = value(record, level.getName());
+                String label = matchingLabel(level, value);
+                if (label == null) {
+                    unmatched[0]++;
+                    return;
+                }
+                Group parent = current;
+                current = current.children.computeIfAbsent(label, key ->
+                        new Group(key, parent == root ? pathSegment(key) : parent.name + "." + pathSegment(key),
+                                parent.name, level.getAttribute()));
+                current.count = Math.addExact(current.count, 1);
             }
         });
+        if (unmatched[0] > 0) {
+            log.warn("{} records did not match a classification decision for dataset {} and option {}",
+                    unmatched[0], request.datasetName(), request.classificationOption());
+        }
+        ClassificationTreeNode result = new ClassificationTreeNode();
+        result.setName("ROOT");
+        result.setLabel("ROOT");
+        result.setLevel(0);
+        result.setChildren(root.children.values().stream().map(child -> toNode(child, 1)).toList());
+        return result;
     }
 
+    private String pathSegment(String label) {
+        return label.isEmpty() ? "%00" : label.replace("%", "%25").replace(".", "%2E");
+    }
 
-    private void updateLinkedTargetNodes(JsonObject record, String[] values,
-                                         int index, Node<JsonObject> node,
-                                         Map<String, List<JsonObject>> dataNodeDataSet) {
+    private String value(JsonObject record, String name) {
+        JsonElement element = record.get(name);
+        if (element == null || !element.isJsonPrimitive()) {
+            throw new IllegalArgumentException("Record is missing scalar classification attribute: " + name);
+        }
+        return element.getAsString();
+    }
 
-        Integer instanceCount = node.getInstanceCount() == null ? 1 : node.getInstanceCount() + 1;
-        node.setInstanceCount(instanceCount);
-
-        if (node.getNodeType(node).equalsIgnoreCase("data")) {
-            if (!dataNodeDataSet.containsKey(node.getNodeName())) {
-                dataNodeDataSet.put(node.getNodeName(), new ArrayList<>());
+    private String matchingLabel(ClassificationNode node, String value) {
+        if (node.getDecisions() == null || node.getDecisions().isEmpty()) {
+            throw new IllegalArgumentException("No decisions configured for " + node.getName());
+        }
+        for (Decision decision : node.getDecisions()) {
+            String expected = decision.getValue() == null ? value : decision.getValue();
+            boolean matches = switch (decision.getType()) {
+                case "STRING_EQ" -> expected.equalsIgnoreCase(value);
+                case "NUMBER_EQ" -> Integer.parseInt(expected) == Integer.parseInt(value);
+                case "GREATER_THAN" -> Double.parseDouble(value) > Double.parseDouble(expected);
+                case "LESS_THAN" -> Double.parseDouble(value) < Double.parseDouble(expected);
+                case "BETWEEN" -> {
+                    String[] bounds = expected.split(",", -1);
+                    if (bounds.length != 2) {
+                        throw new IllegalArgumentException("BETWEEN requires two bounds: " + expected);
+                    }
+                    double number = Double.parseDouble(value);
+                    yield number >= Double.parseDouble(bounds[0]) && number <= Double.parseDouble(bounds[1]);
+                }
+                default -> throw new IllegalArgumentException("Unsupported decision type: " + decision.getType());
+            };
+            if (matches) {
+                return decision.getNodeLabel() == null ? value : decision.getNodeLabel();
             }
-            dataNodeDataSet.get(node.getNodeName()).add(record);
-            return;
         }
-
-        boolean noTargetNodeFound = true;
-        for (Map.Entry<String, Condition> entry : node.getPredicateNode().entrySet()) {
-            String value = values[index];
-            Object convertValue = CommonUtil.convertValueType(entry.getValue().getType(), value);
-
-            if (entry.getValue().getPredicate().test(convertValue)) {
-                Node<JsonObject> targetNode = node.getReferenceNode().get(entry.getKey());
-                updateLinkedTargetNodes(record, values, index + 1, targetNode, dataNodeDataSet);
-                return;
-            }
-        }
-
-        if (noTargetNodeFound) {
-            log.info("no target nodes {} values {}, index {}", record, values, index);
-        }
+        return null;
     }
 
-    public ClassificationTreeNode getClassificationTree(ClassificationTreeRequest classificationTreeRequest) {
-        createClassificationTreeNodes(classificationTreeRequest);
-        return classificationTreeStructure.getDecisionTree();
+    private ClassificationTreeNode toNode(Group group, int level) {
+        ClassificationTreeNode node = new ClassificationTreeNode();
+        node.setName(group.name);
+        node.setLabel(group.label);
+        node.setParent(group.parent);
+        node.setLevel(level);
+        node.setRecordsCount(group.count);
+        node.setAttribute(group.attribute);
+        node.setChildren(group.children.values().stream().map(child -> toNode(child, level + 1)).toList());
+        if (group.children.isEmpty()) {
+            node.setFileName(group.name.replace('.', '_') + ".csv");
+        }
+        return node;
     }
 
-    public List<FlatNode> getFlatClassificationNodeRelations(ClassificationTreeRequest classificationTreeRequest) {
-        ClassificationTreeNode classificationTreeNode = getClassificationTree(classificationTreeRequest);
-        List<FlatNode> flatNodes = new ArrayList<>();
-       /* flatNodes.add(new FlatNode(classificationTreeNode.getName(),
-                classificationTreeNode.getParent(),
-                classificationTreeNode.getLabel(),
-                classificationTreeNode.getRecordsCount()));*/
-
-        classificationTreeNode.getChildren().forEach(treeNode -> {
-            populateFlatNodes(treeNode, flatNodes);
-        });
-        return flatNodes;
+    public List<FlatNode> getFlatClassificationNodeRelations(ClassificationTreeRequest request) {
+        List<FlatNode> result = new ArrayList<>();
+        getClassificationTree(request).getChildren().forEach(node -> populateFlatNodes(node, result));
+        return result;
     }
 
-    private void populateFlatNodes(ClassificationTreeNode classificationTreeNode, List<FlatNode> flatNodes) {
-        flatNodes.add(new FlatNode(classificationTreeNode.getName(),
-                (classificationTreeNode.getParent().equalsIgnoreCase("ROOT") ? "" : classificationTreeNode.getParent()),
-                classificationTreeNode.getLabel(),
-                classificationTreeNode.getRecordsCount(),
-                classificationTreeNode.getAttribute()));
+    private void populateFlatNodes(ClassificationTreeNode node, List<FlatNode> result) {
+        result.add(new FlatNode(node.getName(), node.getLevel() == 1 ? "" : node.getParent(),
+                node.getLabel(), node.getRecordsCount(), node.getAttribute()));
+        node.getChildren().forEach(child -> populateFlatNodes(child, result));
+    }
 
-        if (!CollectionUtils.isEmpty(classificationTreeNode.getChildren())) {
-            classificationTreeNode.getChildren().forEach(treeNode -> {
-                populateFlatNodes(treeNode, flatNodes);
-            });
+    private static final class Group {
+        final String label;
+        final String name;
+        final String parent;
+        final String attribute;
+        final Map<String, Group> children = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        int count;
+
+        Group(String label, String name, String parent, String attribute) {
+            this.label = label;
+            this.name = name;
+            this.parent = parent;
+            this.attribute = attribute;
         }
     }
 }
