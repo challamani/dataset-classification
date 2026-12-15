@@ -1,8 +1,11 @@
 package com.practice.dataclassification.multigroup.meta;
 
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+import java.util.LinkedHashSet;
 import java.util.Set;
 
 public class ClassificationNode {
+    @JsonDeserialize(as = LinkedHashSet.class)
     private Set<Decision> decisions;
     private String name;
     private String type;
