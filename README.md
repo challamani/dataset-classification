@@ -29,6 +29,28 @@ Ordered maps provide exact group lookup without retaining records or building pe
 bitmaps. Bloom filters would not replace exact matching, and Spark or Flink would add
 deployment and data-transfer overhead for this single-node workload.
 
+### Classification algorithm
+
+This is a **single-pass hierarchical aggregation**, not a trained machine-learning
+classifier. For each streamed record, it evaluates the configured decisions in order
+at each level, then looks up or creates a child group and increments its count.
+Children are held in case-insensitive `TreeMap`s (balanced search trees), so each
+lookup costs O(log B) comparisons for B children; decisions cost up to O(D) per
+level. For N records and L levels, aggregation is approximately O(N × L × (D + log B)),
+excluding string comparison and parsing costs. Tree and response memory grow with
+the number and size of distinct group paths, not just the input record count.
+
+### Pull request checks
+
+GitHub Actions runs `mvn verify` on pull requests and pushes to `master` with Java 21.
+The build includes HTTP and integration tests plus the opt-in two-million-record
+regression with a 512 MiB test JVM heap; test reports are retained as an artifact.
+To run the same checks locally:
+
+```sh
+mvn -DlargeDatasetTest=true -DargLine=-Xmx512m verify
+```
+
 Local measurements with Java 21, a 128 MiB maximum heap, and 2 CPUs:
 
 - A generated 47.3 MiB XLSX with two million rows across two worksheets, two million
