@@ -57,10 +57,16 @@ public class ClassificationTreeService {
                     unmatched[0]++;
                     return;
                 }
-                Group parent = current;
-                current = current.children.computeIfAbsent(label, key ->
-                        new Group(key, parent == root ? pathSegment(key) : parent.name + "." + pathSegment(key),
-                                parent.name, level.getAttribute()));
+                if (current.children == null) {
+                    current.children = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+                }
+                Group child = current.children.get(label);
+                if (child == null) {
+                    String name = current == root ? pathSegment(label) : current.name + "." + pathSegment(label);
+                    child = new Group(label, name, current.name, level.getAttribute());
+                    current.children.put(label, child);
+                }
+                current = child;
                 current.count = Math.addExact(current.count, 1);
             }
         });
@@ -72,7 +78,8 @@ public class ClassificationTreeService {
         result.setName("ROOT");
         result.setLabel("ROOT");
         result.setLevel(0);
-        result.setChildren(root.children.values().stream().map(child -> toNode(child, 1)).toList());
+        result.setChildren(root.children == null ? List.of()
+                : root.children.values().stream().map(child -> toNode(child, 1)).toList());
         return result;
     }
 
@@ -124,8 +131,9 @@ public class ClassificationTreeService {
         node.setLevel(level);
         node.setRecordsCount(group.count);
         node.setAttribute(group.attribute);
-        node.setChildren(group.children.values().stream().map(child -> toNode(child, level + 1)).toList());
-        if (group.children.isEmpty()) {
+        node.setChildren(group.children == null ? List.of()
+                : group.children.values().stream().map(child -> toNode(child, level + 1)).toList());
+        if (group.children == null) {
             node.setFileName(group.name.replace('.', '_') + ".csv");
         }
         return node;
@@ -148,7 +156,7 @@ public class ClassificationTreeService {
         final String name;
         final String parent;
         final String attribute;
-        final Map<String, Group> children = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        Map<String, Group> children;
         int count;
 
         Group(String label, String name, String parent, String attribute) {

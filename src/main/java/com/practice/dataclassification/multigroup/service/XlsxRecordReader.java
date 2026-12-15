@@ -11,18 +11,22 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
-/** Reads the first XLSX worksheet without loading the workbook or shared strings into heap. */
+/** Reads XLSX worksheets without loading the workbook or shared strings into heap. */
 @Component
 public class XlsxRecordReader {
     private static final long MAX_XML_BYTES = 2L * 1024 * 1024 * 1024;
@@ -30,60 +34,83 @@ public class XlsxRecordReader {
     private static final int MAX_COLUMNS = 16_384;
 
     public void read(Path file, Consumer<JsonObject> consumer) throws IOException {
+        read(file, false, consumer);
+    }
+
+    public void read(Path file, boolean allSheets, Consumer<JsonObject> consumer) throws IOException {
         try (ZipFile zip = new ZipFile(file.toFile()); SharedStrings strings = new SharedStrings()) {
             ZipEntry shared = zip.getEntry("xl/sharedStrings.xml");
             if (shared != null) {
                 readSharedStrings(zip, shared, strings);
             }
-            readSheet(zip, requiredEntry(zip, firstSheetPath(zip)), strings, consumer);
+            strings.finish();
+            List<String> headers = null;
+            for (String sheetPath : sheetPaths(zip, allSheets)) {
+                headers = readSheet(zip, requiredEntry(zip, sheetPath), strings, headers, consumer);
+            }
         } catch (XMLStreamException e) {
             throw new IOException("Invalid XLSX XML", e);
         }
     }
 
-    private String firstSheetPath(ZipFile zip) throws IOException, XMLStreamException {
-        String relationship = null;
+    private List<String> sheetPaths(ZipFile zip, boolean allSheets) throws IOException, XMLStreamException {
+        List<String> relationships = new ArrayList<>();
         try (InputStream input = open(zip, requiredEntry(zip, "xl/workbook.xml"))) {
             XMLStreamReader xml = xml(input);
             try {
                 while (xml.hasNext()) {
                     if (next(xml) == XMLStreamConstants.START_ELEMENT && "sheet".equals(xml.getLocalName())) {
-                        relationship = xml.getAttributeValue("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id");
-                        break;
+                        String relationship = xml.getAttributeValue("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "id");
+                        if (relationship == null) throw new IOException("XLSX sheet has no relationship");
+                        relationships.add(relationship);
+                        if (!allSheets) break;
                     }
                 }
             } finally {
                 xml.close();
             }
         }
-        if (relationship == null) {
+        if (relationships.isEmpty()) {
             throw new IOException("XLSX has no worksheet");
         }
+        Set<String> requested = new HashSet<>(relationships);
+        if (requested.size() != relationships.size()) throw new IOException("Duplicate XLSX worksheet relationship");
+        Map<String, String> paths = new java.util.HashMap<>();
         try (InputStream input = open(zip, requiredEntry(zip, "xl/_rels/workbook.xml.rels"))) {
             XMLStreamReader xml = xml(input);
             try {
                 while (xml.hasNext()) {
                     if (next(xml) == XMLStreamConstants.START_ELEMENT && "Relationship".equals(xml.getLocalName())
-                            && relationship.equals(xml.getAttributeValue(null, "Id"))) {
+                            && requested.contains(xml.getAttributeValue(null, "Id"))) {
+                        String relationship = xml.getAttributeValue(null, "Id");
                         String target = xml.getAttributeValue(null, "Target");
                         String type = xml.getAttributeValue(null, "Type");
                         if ("External".equalsIgnoreCase(xml.getAttributeValue(null, "TargetMode"))
                                 || target == null || type == null || !type.endsWith("/worksheet")) {
-                            throw new IOException("First XLSX sheet is not an internal worksheet");
+                            throw new IOException("XLSX sheet is not an internal worksheet");
                         }
                         Path path = target.startsWith("/") ? Path.of(target.substring(1)) : Path.of("xl").resolve(target);
                         String normalized = path.normalize().toString().replace('\\', '/');
                         if (!normalized.startsWith("xl/worksheets/")) {
                             throw new IOException("Invalid worksheet path");
                         }
-                        return normalized;
+                        if (paths.putIfAbsent(relationship, normalized) != null)
+                            throw new IOException("Duplicate XLSX relationship definition");
                     }
                 }
             } finally {
                 xml.close();
             }
         }
-        throw new IOException("XLSX worksheet relationship not found");
+        List<String> result = new ArrayList<>(relationships.size());
+        Set<String> seenPaths = new HashSet<>();
+        for (String relationship : relationships) {
+            String path = paths.get(relationship);
+            if (path == null) throw new IOException("XLSX worksheet relationship not found");
+            if (!seenPaths.add(path)) throw new IOException("XLSX worksheets must reference distinct files");
+            result.add(path);
+        }
+        return result;
     }
 
     private void readSharedStrings(ZipFile zip, ZipEntry entry, SharedStrings strings) throws IOException, XMLStreamException {
@@ -119,7 +146,8 @@ public class XlsxRecordReader {
         }
     }
 
-    private void readSheet(ZipFile zip, ZipEntry entry, SharedStrings strings, Consumer<JsonObject> consumer)
+    private List<String> readSheet(ZipFile zip, ZipEntry entry, SharedStrings strings,
+                                   List<String> expectedHeaders, Consumer<JsonObject> consumer)
             throws IOException, XMLStreamException {
         try (InputStream input = open(zip, entry)) {
             XMLStreamReader xml = xml(input);
@@ -182,6 +210,8 @@ public class XlsxRecordReader {
                                             throw new IOException("XLSX headers must be nonempty and unique");
                                     }
                                     if (headers.isEmpty()) throw new IOException("XLSX header row is empty");
+                                    if (expectedHeaders != null && !headers.equals(expectedHeaders))
+                                        throw new IOException("XLSX worksheets must have identical headers in the same order");
                                 } else if (row.stream().anyMatch(cell -> cell != null && !cell.isEmpty())) {
                                     if (row.size() > headers.size()) throw new IOException("XLSX row has more columns than its header");
                                     JsonObject record = new JsonObject();
@@ -197,6 +227,7 @@ public class XlsxRecordReader {
                     }
                 }
                 if (headers == null) throw new IOException("XLSX worksheet is empty");
+                return headers;
             } finally {
                 xml.close();
             }
@@ -259,33 +290,100 @@ public class XlsxRecordReader {
     }
 
     private static final class SharedStrings implements AutoCloseable {
+        private static final int BUFFER_SIZE = 64 * 1024;
+        private static final int INDEX_RECORD_SIZE = Long.BYTES + Integer.BYTES;
+        private static final int MAX_CACHE_ENTRIES = 4096;
+        private static final int MAX_CACHE_BYTES = 2 * 1024 * 1024;
         private final Path dataPath;
         private final Path indexPath;
         private final RandomAccessFile data;
         private final RandomAccessFile index;
+        private final ByteBuffer dataBuffer = ByteBuffer.allocate(BUFFER_SIZE);
+        private final ByteBuffer indexBuffer = ByteBuffer.allocate(BUFFER_SIZE);
+        private final byte[] indexRecord = new byte[INDEX_RECORD_SIZE];
+        private final ByteBuffer indexReader = ByteBuffer.wrap(indexRecord);
+        private final Map<Integer, String> cache = new LinkedHashMap<>(128, 0.75f, true);
+        private long dataOffset;
+        private int stringCount;
+        private int cacheBytes;
 
         SharedStrings() throws IOException {
             dataPath = Files.createTempFile("xlsx-strings-", ".data");
-            indexPath = Files.createTempFile("xlsx-strings-", ".index");
-            data = new RandomAccessFile(dataPath.toFile(), "rw");
-            index = new RandomAccessFile(indexPath.toFile(), "rw");
+            Path createdIndex = null;
+            RandomAccessFile openedData = null;
+            RandomAccessFile openedIndex = null;
+            try {
+                createdIndex = Files.createTempFile("xlsx-strings-", ".index");
+                openedData = new RandomAccessFile(dataPath.toFile(), "rw");
+                openedIndex = new RandomAccessFile(createdIndex.toFile(), "rw");
+            } catch (IOException e) {
+                try {
+                    if (openedData != null) openedData.close();
+                    if (openedIndex != null) openedIndex.close();
+                    if (createdIndex != null) Files.deleteIfExists(createdIndex);
+                    Files.deleteIfExists(dataPath);
+                } catch (IOException cleanup) {
+                    e.addSuppressed(cleanup);
+                }
+                throw e;
+            }
+            indexPath = createdIndex;
+            data = openedData;
+            index = openedIndex;
         }
 
         void add(String value) throws IOException {
             byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-            index.writeLong(data.getFilePointer());
-            data.writeInt(bytes.length);
-            data.write(bytes);
+            if (stringCount == Integer.MAX_VALUE) throw new IOException("Too many XLSX shared strings");
+            if (indexBuffer.remaining() < INDEX_RECORD_SIZE) flush(index.getChannel(), indexBuffer);
+            indexBuffer.putLong(dataOffset).putInt(bytes.length);
+            dataOffset += bytes.length;
+            stringCount++;
+            int position = 0;
+            while (position < bytes.length) {
+                if (!dataBuffer.hasRemaining()) flush(data.getChannel(), dataBuffer);
+                int length = Math.min(dataBuffer.remaining(), bytes.length - position);
+                dataBuffer.put(bytes, position, length);
+                position += length;
+            }
+        }
+
+        void finish() throws IOException {
+            flush(index.getChannel(), indexBuffer);
+            flush(data.getChannel(), dataBuffer);
+        }
+
+        private void flush(FileChannel channel, ByteBuffer buffer) throws IOException {
+            buffer.flip();
+            while (buffer.hasRemaining()) channel.write(buffer);
+            buffer.clear();
         }
 
         String get(int id) throws IOException {
-            if (id < 0 || (long) id * Long.BYTES >= index.length()) throw new IOException("Invalid shared string index");
-            index.seek((long) id * Long.BYTES);
-            data.seek(index.readLong());
-            int length = data.readInt();
+            if (id < 0 || id >= stringCount) throw new IOException("Invalid shared string index");
+            String cached = cache.get(id);
+            if (cached != null) return cached;
+            index.seek((long) id * INDEX_RECORD_SIZE);
+            index.readFully(indexRecord);
+            indexReader.rewind();
+            long offset = indexReader.getLong();
+            int length = indexReader.getInt();
             byte[] bytes = new byte[length];
+            data.seek(offset);
             data.readFully(bytes);
-            return new String(bytes, StandardCharsets.UTF_8);
+            String value = new String(bytes, StandardCharsets.UTF_8);
+            int weight = value.length() * 2 + 96;
+            if (weight <= MAX_CACHE_BYTES) {
+                while (!cache.isEmpty() && (cache.size() >= MAX_CACHE_ENTRIES || cacheBytes + weight > MAX_CACHE_BYTES)) {
+                    var entries = cache.entrySet().iterator();
+                    var oldest = entries.next();
+                    cacheBytes -= oldest.getValue().length() * 2 + 96;
+                    entries.remove();
+                }
+                cache.put(id, value);
+                cacheBytes += weight;
+            }
+            return value;
         }
 
         @Override public void close() throws IOException {

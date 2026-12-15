@@ -29,12 +29,24 @@ Ordered maps provide exact group lookup without retaining records or building pe
 bitmaps. Bloom filters would not replace exact matching, and Spark or Flink would add
 deployment and data-transfer overhead for this single-node workload.
 
-As a reproducible reference, a locally generated workbook containing 500,000 rows,
-100 departments and 10 correlated skill values (100 leaf groups, 9.1 MiB compressed;
-inline strings) uploaded in
-1.98 seconds and classified in 0.60 seconds with Java 21 and `-Xmx128m`. This is not a
-general throughput or memory guarantee; hardware, string cardinality, workbook layout,
-disk speed, and tree size all matter.
+Local measurements with Java 21, a 128 MiB maximum heap, and 2 CPUs:
+
+- A generated 47.3 MiB XLSX with two million rows across two worksheets, two million
+  distinct shared-string IDs, and 100 leaf groups uploaded in 15.11 seconds and
+  classified in 1.92 seconds. The JVM's peak resident memory was about 225 MiB;
+  the persisted dataset occupied 182 MiB.
+- A generated JSON array with two million rows and 100,000 leaf groups uploaded in
+  4.19 seconds and classified in 2.60 seconds. Peak JVM resident memory was about
+  244 MiB, and the response was 23 MiB.
+
+All group counts were verified. These single-run results are not general throughput or
+memory guarantees; hardware, record width, cardinality, concurrent requests, workbook
+layout, and disk speed all matter. The opt-in regression test generates and checks two
+million records with 100,000 leaf groups, requiring temporary disk space:
+
+```sh
+mvn -DlargeDatasetTest=true -Dtest=LargeDatasetTest -DargLine=-Xmx128m test
+```
 
 ### Upload an Excel workbook
 
@@ -42,9 +54,23 @@ disk speed, and tree size all matter.
 curl -F file=@employees.xlsx http://localhost:8080/api/dataset/employee/xlsx
 ```
 
-The first worksheet's first row supplies unique, nonempty column names matching the
+Excel supports at most 1,048,576 rows per worksheet, including the header. To import
+two million records from one workbook, split them across worksheets and opt in to
+reading all of them:
+
+```sh
+curl -F file=@employees.xlsx 'http://localhost:8080/api/dataset/employee/xlsx?allSheets=true'
+```
+
+By default, only the first worksheet is read. With `allSheets=true`, all sheets,
+including hidden sheets, must be worksheets with identical headers in the same order;
+the entire upload is discarded if any sheet fails. Alternatively, upload multiple
+workbooks to the same dataset: each successful upload appends records.
+
+Each worksheet's first row supplies unique, nonempty column names matching the
 metadata. Subsequent nonempty rows are appended as flat records. The importer streams
-XLSX XML and keeps the shared-string index on temporary disk instead of heap; it uses
+XLSX XML and keeps the shared-string index on temporary disk with a bounded in-memory
+cache; it uses
 disk space for the uploaded workbook, shared strings, and the staged dataset. Only
 `.xlsx` files are supported, not `.xls`, encrypted files, or external worksheets.
 Cells are imported as text using their stored values, not Excel's display formatting:

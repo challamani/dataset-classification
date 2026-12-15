@@ -54,6 +54,15 @@ class ClassificationIntegrationTest {
     }
 
     @Test
+    void classifiesAnEmptyDataset() {
+        CommonDatasetRepository repository = new CommonDatasetRepository(temp.toString());
+        repository.saveFrom("employee", consumer -> { });
+        var tree = service(repository).getClassificationTree(
+                new ClassificationTreeRequest("employee", "superDepartment.department.skill"));
+        assertTrue(tree.getChildren().isEmpty());
+    }
+
+    @Test
     void numericSplitsUseLabelsAndCorrectBoundaries() {
         CommonDatasetRepository repository = new CommonDatasetRepository(temp.toString());
         repository.saveFrom("order", consumer -> {
@@ -118,6 +127,73 @@ class ClassificationIntegrationTest {
                 .getChildren().get(0).getChildren().get(0).getChildren().get(0);
         assertEquals("Engineering.Finance.Java", leaf.getName());
         assertEquals(1, leaf.getRecordsCount());
+    }
+
+    @Test
+    void importsAllSheetsOnlyWhenRequested() throws Exception {
+        byte[] workbook = multiSheetWorkbook("""
+                <row r="1"><c r="A1" t="inlineStr"><is><t>superDepartment</t></is></c><c r="B1" t="inlineStr"><is><t>department</t></is></c><c r="C1" t="inlineStr"><is><t>skill</t></is></c></row>
+                <row r="2"><c r="A2" t="inlineStr"><is><t>A</t></is></c><c r="B2" t="inlineStr"><is><t>B</t></is></c><c r="C2" t="inlineStr"><is><t>D</t></is></c></row>
+                """);
+        CommonDatasetRepository firstOnly = new CommonDatasetRepository(temp.resolve("first").toString());
+        mvc(firstOnly).perform(multipart("/api/dataset/employee/xlsx")
+                .file(new MockMultipartFile("file", "data.xlsx", "application/octet-stream", workbook)))
+                .andExpect(status().isCreated());
+        var request = new ClassificationTreeRequest("employee", "superDepartment.department.skill");
+        assertEquals(1, service(firstOnly).getClassificationTree(request).getChildren().get(0).getRecordsCount());
+
+        CommonDatasetRepository all = new CommonDatasetRepository(temp.resolve("all").toString());
+        mvc(all).perform(multipart("/api/dataset/employee/xlsx")
+                .file(new MockMultipartFile("file", "data.xlsx", "application/octet-stream", workbook))
+                .param("allSheets", "true"))
+                .andExpect(status().isCreated());
+        var department = service(all).getClassificationTree(request).getChildren().get(0).getChildren().get(0);
+        assertEquals(2, department.getRecordsCount());
+        assertEquals(List.of("C", "D"), department.getChildren().stream().map(ClassificationTreeNode::getLabel).toList());
+    }
+
+    @Test
+    void mismatchedSheetHeadersDoNotPublishEarlierSheets() throws Exception {
+        Path file = temp.resolve("mismatch.xlsx");
+        Files.write(file, multiSheetWorkbook("""
+                <row r="1"><c r="A1" t="inlineStr"><is><t>different</t></is></c></row>
+                """));
+        CommonDatasetRepository repository = new CommonDatasetRepository(temp.toString());
+        assertThrows(RuntimeException.class, () -> repository.saveFrom("employee",
+                consumer -> new XlsxRecordReader().read(file, true, consumer)));
+        List<Object> records = new ArrayList<>();
+        repository.forEach("employee", records::add);
+        assertTrue(records.isEmpty());
+    }
+
+    @Test
+    void rejectsDuplicateWorksheetTargets() throws Exception {
+        Path file = temp.resolve("duplicate.xlsx");
+        Files.write(file, multiSheetWorkbook("", "worksheets/sheet1.xml"));
+        assertThrows(IOException.class, () -> new XlsxRecordReader().read(file, true, record -> fail("Duplicate sheet")));
+    }
+
+    @Test
+    void readsSharedStringsAcrossBufferBoundariesAndCacheEvictions() throws Exception {
+        String large = "x".repeat(70_000) + "中";
+        StringBuilder strings = new StringBuilder("<si><t>value</t></si><si><t>").append(large).append("</t></si>");
+        StringBuilder rows = new StringBuilder("<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c></row>");
+        for (int i = 0; i < 7_000; i++) {
+            strings.append("<si><t>id-").append(i).append("</t></si>");
+            rows.append("<row r=\"").append(i + 2).append("\"><c r=\"A").append(i + 2)
+                    .append("\" t=\"s\"><v>").append(i + 2).append("</v></c></row>");
+        }
+        rows.append("<row r=\"7002\"><c r=\"A7002\" t=\"s\"><v>1</v></c></row>");
+        rows.append("<row r=\"7003\"><c r=\"A7003\" t=\"s\"><v>2</v></c></row>");
+        Path file = temp.resolve("strings.xlsx");
+        Files.write(file, workbook(rows.toString(), strings.toString()));
+        int[] count = {0};
+        new XlsxRecordReader().read(file, record -> {
+            String expected = count[0] < 7000 ? "id-" + count[0] : count[0] == 7000 ? large : "id-0";
+            assertEquals(expected, record.get("value").getAsString());
+            count[0]++;
+        });
+        assertEquals(7002, count[0]);
     }
 
     @Test
@@ -199,6 +275,30 @@ class ClassificationIntegrationTest {
                     """);
             entry(zip, "xl/sharedStrings.xml", strings.startsWith("<!DOCTYPE") ? strings : "<sst>" + strings + "</sst>");
             entry(zip, "xl/worksheets/sheet7.xml", "<worksheet><sheetData>" + rows + "</sheetData></worksheet>");
+        }
+        return output.toByteArray();
+    }
+
+    private byte[] multiSheetWorkbook(String secondRows) throws IOException {
+        return multiSheetWorkbook(secondRows, "worksheets/sheet2.xml");
+    }
+
+    private byte[] multiSheetWorkbook(String secondRows, String secondTarget) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        try (ZipOutputStream zip = new ZipOutputStream(output)) {
+            entry(zip, "xl/workbook.xml", """
+                    <workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet r:id="rId5"/><sheet r:id="rId7"/></sheets></workbook>
+                    """);
+            entry(zip, "xl/_rels/workbook.xml.rels", """
+                    <Relationships><Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="%s"/><Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>
+                    """.formatted(secondTarget));
+            entry(zip, "xl/worksheets/sheet1.xml", """
+                    <worksheet><sheetData>
+                    <row r="1"><c r="A1" t="inlineStr"><is><t>superDepartment</t></is></c><c r="B1" t="inlineStr"><is><t>department</t></is></c><c r="C1" t="inlineStr"><is><t>skill</t></is></c></row>
+                    <row r="2"><c r="A2" t="inlineStr"><is><t>A</t></is></c><c r="B2" t="inlineStr"><is><t>B</t></is></c><c r="C2" t="inlineStr"><is><t>C</t></is></c></row>
+                    </sheetData></worksheet>
+                    """);
+            entry(zip, "xl/worksheets/sheet2.xml", "<worksheet><sheetData>" + secondRows + "</sheetData></worksheet>");
         }
         return output.toByteArray();
     }

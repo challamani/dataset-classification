@@ -15,6 +15,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestPart;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
@@ -56,11 +57,12 @@ public class DatasetController {
     }
 
     @PostMapping(value = "/api/dataset/{datasetName}/xlsx", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-    public ResponseEntity<String> saveXlsx(@PathVariable String datasetName, @RequestPart("file") MultipartFile file) throws IOException {
+    public ResponseEntity<String> saveXlsx(@PathVariable String datasetName, @RequestPart("file") MultipartFile file,
+                                           @RequestParam(defaultValue = "false") boolean allSheets) throws IOException {
         Path temporary = Files.createTempFile("dataset-upload-", ".xlsx");
         try {
             file.transferTo(temporary);
-            repository.saveFrom(datasetName, consumer -> xlsxReader.read(temporary, consumer));
+            repository.saveFrom(datasetName, consumer -> xlsxReader.read(temporary, allSheets, consumer));
         } finally {
             Files.deleteIfExists(temporary);
         }
